@@ -1,0 +1,236 @@
+import asyncio
+import base64
+import gzip
+import os
+import shutil
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import AsyncMock, patch
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+
+class TestProxyVaultCore(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="pv_unit_")
+        self.prev_cwd = os.getcwd()
+        self._saved_env = {k: os.environ.get(k) for k in ("TELEGRAM_BOT_TOKEN", "OWNER_ID")}
+        os.chdir(self.tmp)
+        os.environ.setdefault("TELEGRAM_BOT_TOKEN", "123456:FAKE_TOKEN_FOR_TEST_ABCDEFGHIJKL")
+        os.environ.setdefault("OWNER_ID", "999999")
+
+    def tearDown(self):
+        os.chdir(self.prev_cwd)
+        for k, v in self._saved_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_secret_redaction_including_tracebacks(self):
+        import config
+        out = config.redact_secrets(
+            "https://api.telegram.org/bot123456:ABCDEFGHijklmnopQRSTuvwx1234/getMe socks5://alice:s3cr3t@1.2.3.4:1080"
+        )
+        self.assertNotIn("ABCDEFGH", out)
+        self.assertNotIn("s3cr3t", out)
+        self.assertIn("<REDACTED>", out)
+
+        # Verify _RedactingFormatter also scrubs exception tracebacks on stdout
+        import logging
+        fmt = config._RedactingFormatter("%(message)s")
+        try:
+            raise RuntimeError("boom bot999999:ZZZZZZZZZZZZZZZZZZZZZZZZ socks5://u:pw99@8.8.8.8:1080")
+        except RuntimeError:
+            rec = logging.LogRecord("t", logging.ERROR, "", 0, "failed", (), sys.exc_info())
+        formatted = fmt.format(rec)
+        self.assertNotIn("ZZZZZZZZ", formatted)
+        self.assertNotIn("pw99", formatted)
+        self.assertIn("<REDACTED>", formatted)
+
+    def test_parsers_and_bounded_base64(self):
+        from sources_pkg import extract_auth_proxies, extract_proxies_from_text
+        sep = extract_proxies_from_text("1.2.3.4 8080\n5.6.7.8|1080", "http")
+        self.assertIn("http://1.2.3.4:8080", sep)
+        self.assertIn("http://5.6.7.8:1080", sep)
+
+        csv_out = extract_proxies_from_text("id,ip,port,protocol\n42,1.2.3.4,8080,socks5\n", "http")
+        self.assertIn("socks5://1.2.3.4:8080", csv_out)
+
+        auth = extract_auth_proxies("socks5://u1:p1@8.8.8.8:1080\n%23:139ms@9.9.9.9:8080")
+        self.assertEqual(auth, ["socks5://u1:p1@8.8.8.8:1080"])
+
+        # Fake comment/latency auth tags must NOT leak via USERPASS_AT_RE into full parser
+        parsed_fake = extract_proxies_from_text("http://#:184ms@8.219.97.248:80\nhttp://%23:229ms@8.219.97.248:80", "http")
+        self.assertEqual(parsed_fake, ["http://8.219.97.248:80"])
+
+        # Double-encoded base64 must NOT recurse endlessly
+        once = base64.b64encode(b"1.2.3.4:8080").decode()
+        twice = base64.b64encode(once.encode()).decode()
+        self.assertEqual(extract_proxies_from_text(once, "http"), ["http://1.2.3.4:8080"])
+        self.assertEqual(extract_proxies_from_text(twice, "http"), [])
+
+    def test_ssrf_resolver_blocks_cgnat_and_mapped(self):
+        from sources_pkg import SafeDNSResolver
+        r = SafeDNSResolver()
+
+        async def _run():
+            for bad in (
+                "127.0.0.1", "169.254.169.254", "10.0.0.1", "100.64.0.1",
+                "::ffff:100.64.0.1", "::ffff:127.0.0.1", "localhost", "metadata.google.internal",
+            ):
+                with self.assertRaises(OSError, msg=f"Should have blocked {bad}"):
+                    await r.resolve(bad, 80)
+            ok = await r.resolve("8.8.8.8", 443)
+            self.assertEqual(ok[0]["host"], "8.8.8.8")
+
+        asyncio.run(_run())
+
+    def test_storage_stats_no_double_count_and_elite_cap_isolated(self):
+        import config
+        import storage
+        db = storage.VaultDB(Path(self.tmp) / "test.db")
+        try:
+            day = config.utc_today_str()
+            p_elite = {"proxy": "http://8.8.4.4:8080", "label": "ELITE-RESIDENTIAL", "proto": "https", "ip_country": "US", "anonymity": "elite", "ip_type": "residential", "capacity": "HIGH", "latency_ms": 300, "https_ok": True, "ip_score": 88}
+            p_elite2 = {**p_elite, "proxy": "http://8.8.4.5:8080"}
+            p_dc = {"proxy": "http://9.9.9.9:8080", "label": "ELITE-DATACENTER", "proto": "https", "ip_country": "US", "anonymity": "elite", "ip_type": "datacenter", "capacity": "HIGH", "latency_ms": 200, "https_ok": True, "ip_score": 50}
+
+            # max_elite=1 caps ELITE-RESIDENTIAL, NOT ELITE-DATACENTER
+            stored = db.upsert_proxies_batch(day, [p_elite, p_elite2, p_dc], max_total=100, max_elite=1)
+            self.assertEqual(len(stored), 2)
+            st = db.get_country_stat(day, "US")
+            self.assertEqual(st["total"], 2)
+            self.assertEqual(st["elite"], 1)
+            self.assertFalse(st["done"])
+
+            # Replacing an existing proxy MUST NOT double-count
+            db.upsert_proxies_batch(day, [p_elite], max_total=100, max_elite=1)
+            st2 = db.get_country_stat(day, "US")
+            self.assertEqual(st2["total"], 2)
+            self.assertEqual(st2["elite"], 1)
+
+            # Recheck deletion updates country_stats accurately
+            db.apply_recheck_results(["http://8.8.4.4:8080"], [], max_total=100)
+            st3 = db.get_country_stat(day, "US")
+            self.assertEqual(st3["total"], 1)
+            self.assertEqual(st3["elite"], 0)
+
+            # Clearing day resets country_stats too
+            db.delete_proxies_day(day)
+            st4 = db.get_country_stat(day, "US")
+            self.assertEqual(st4["total"], 0)
+        finally:
+            db.close()
+
+    def test_checker_classification_safety_and_dnsbl_cleanup(self):
+        import checker_pkg
+        from checker_pkg.reputation import DNSBL_ZONES
+        self.assertNotIn("dnsbl.sorbs.net", DNSBL_ZONES)
+        self.assertNotIn("b.barracudacentral.org", DNSBL_ZONES)
+        self.assertEqual(checker_pkg._ip_of("http://1.2.3.4:pw@5.6.7.8:8080"), "5.6.7.8")
+        self.assertIsNone(checker_pkg._valid_ip_str("access denied."))
+        self.assertEqual(checker_pkg._connector_url("https://1.2.3.4:8443"), "http://1.2.3.4:8443")
+
+        with self.assertRaises(ValueError):
+            checker_pkg._safe_gunzip(gzip.compress(b"A" * 2048), max_bytes=1024)
+
+        class FakeCountry:
+            def get(self, _ip): return {"country": {"iso_code": "US"}}
+        class UnknownASN:
+            def get(self, _ip): return {"autonomous_system_organization": "Mystery LLC", "autonomous_system_number": 64500}
+        class ComcastASN:
+            def get(self, _ip): return {"autonomous_system_organization": "Comcast Cable Communications", "autonomous_system_number": 7922}
+
+        self.assertEqual(checker_pkg._lookup_mmdb_sync("1.1.1.1", FakeCountry(), UnknownASN())["type"], "unverified")
+        self.assertEqual(checker_pkg._lookup_mmdb_sync("1.1.1.1", FakeCountry(), ComcastASN())["type"], "residential")
+
+    def test_admin_callback_guards(self):
+        from bot_app.constants import PERM_DEAD_RE, clear_awaiting_flags, is_admin_callback
+        for cb in ("src_prune_preview", "src_prune_confirm", "owner_retest_sources", "auth_menu", "auth_clear_yes", "adm_home", "send_files", "progress"):
+            self.assertTrue(is_admin_callback(cb), cb)
+        for cb in ("quick_best", "f_tier_menu", "pool_stats", "my_quota", "back_main"):
+            self.assertFalse(is_admin_callback(cb), cb)
+        self.assertIsNone(PERM_DEAD_RE.search("Timeout (4040ms)"))
+        self.assertIsNotNone(PERM_DEAD_RE.search("HTTP 404 (permanent)"))
+        ud = {"awaiting_limits": True, "f_tier": "BEST"}
+        clear_awaiting_flags(ud)
+        self.assertEqual(ud, {"f_tier": "BEST"})
+
+    def test_deliver_and_commit_still_records_quota_if_edit_fails(self):
+        from bot_app.context import AppContext
+        from bot_app.delivery import deliver_and_commit
+        import config
+
+        class FakeMsg:
+            reply_document = AsyncMock(return_value=None)
+
+        class FakeQuery:
+            message = FakeMsg()
+            edit_message_text = AsyncMock(side_effect=RuntimeError("edit failed"))
+
+        ctx = AppContext(settings=config.get_settings(), db=None, logger=config.setup_logging())
+        proxies = [f"http://1.2.3.{i}:8080" for i in range(1, 35)]
+        with patch("bot_app.delivery.fetch_proxies_with_channel_fallback", new=AsyncMock(return_value=(proxies, None, 2))), \
+             patch("bot_app.delivery.record_user_usage") as mock_record:
+            asyncio.run(deliver_and_commit(ctx, FakeQuery(), 123, False, 34, None, "BEST", None, "any", None))
+        FakeMsg.reply_document.assert_awaited_once()
+        mock_record.assert_called_once_with(123, 34, 2)
+
+    def test_all_countries_done_ignores_max_elite(self):
+        from worker_pkg import queries as q
+        with patch.object(q, "list_countries", return_value=["US"]), \
+             patch.object(q, "get_max_limits", return_value=(1000, 5)), \
+             patch.object(q, "all_country_stats", return_value={"US": {"total": 10, "elite": 5, "done": False}}):
+            self.assertFalse(q.all_countries_done())
+        with patch.object(q, "list_countries", return_value=["US"]), \
+             patch.object(q, "get_max_limits", return_value=(10, 5)), \
+             patch.object(q, "all_country_stats", return_value={"US": {"total": 10, "elite": 5, "done": False}}):
+            self.assertTrue(q.all_countries_done())
+
+    def test_notifications_summary_sends_to_log_group_without_file_channel(self):
+        from bot_app.notifications import TelegramNotifier
+        import config
+
+        class FakeBot:
+            send_message = AsyncMock(return_value=None)
+            send_document = AsyncMock(return_value=None)
+
+        class FakeApp:
+            bot = FakeBot()
+
+        class FakeCtx:
+            app = FakeApp()
+            file_channel_id = ""
+            log_group_id = "-100123"
+            owner_id = 1
+            logger = config.setup_logging()
+
+        ok = asyncio.run(TelegramNotifier(FakeCtx()).on_summary({"date": "2026-12-23", "countries": ["US"], "country_stats": {"US": {"total": 2, "elite": 1}}, "counts": {}}))
+        self.assertTrue(ok)
+        FakeBot.send_message.assert_awaited_once()
+        FakeBot.send_document.assert_not_awaited()
+
+    def test_web_server_fail_closed_and_template(self):
+        import web_server
+        ok, code, _ = web_server._check_logs_auth(type("R", (), {"headers": {}})(), "", False)
+        self.assertFalse(ok)
+        self.assertEqual(code, 403)
+        ok, code, _ = web_server._check_logs_auth(type("R", (), {"headers": {"X-Logs-Token": "tok"}})(), "tok", False)
+        self.assertTrue(ok)
+        self.assertEqual(code, 200)
+
+        os.makedirs("templates", exist_ok=True)
+        shutil.copy(ROOT / "templates" / "index.html", Path("templates") / "index.html")
+        rendered = web_server._render_index_html({"scraper_state": "scanning", "clean_proxies": 12}, 120, True)
+        self.assertIn("12", rendered)
+        self.assertNotIn("{{", rendered)
+        self.assertNotIn("{%", rendered)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,3 @@
+name = "proxy-vault-echo"
+main = "echo.js"
+compatibility_date = "2025-01-01"

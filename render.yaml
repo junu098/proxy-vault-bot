@@ -1,0 +1,22 @@
+services:
+  - type: web
+    name: proxy-vault-bot
+    runtime: docker
+    plan: free
+    region: frankfurt
+    healthCheckPath: /health
+    envVars:
+      - key: TELEGRAM_BOT_TOKEN
+        sync: false
+      - key: OWNER_ID
+        sync: false
+      - key: LOG_GROUP_ID
+        sync: false
+      - key: FILE_CHANNEL_ID
+        sync: false
+      - key: LOGS_SECRET
+        generateValue: true
+      - key: ECHO_URL
+        sync: false
+      - key: PORT
+        value: "8000"

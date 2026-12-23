@@ -1,0 +1,6 @@
+﻿"""Entrypoint for Proxy Vault Telegram bot & in-process aiohttp health server."""
+
+from bot_app import main
+
+if __name__ == "__main__":
+    main()
