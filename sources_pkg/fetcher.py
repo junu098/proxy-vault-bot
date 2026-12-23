@@ -1,6 +1,7 @@
 """Async HTTP fetching with redirect validation, ETag cache, jsDelivr fallback, and cooldowns."""
 
 import asyncio
+import json
 import random
 import re
 import time
@@ -30,6 +31,16 @@ MAX_RESPONSE_BYTES = 10 * 1024 * 1024
 MAX_REDIRECTS = 5
 PERMANENT_HTTP_ERRORS = {400, 401, 403, 404, 410, 451}
 RETRY_TIMEOUTS = (8.0, 12.0, 16.0, 22.0, 28.0)
+CHECKERPROXY_ARCHIVE_RE = re.compile(
+    r"^https?://(?:www\.)?checkerproxy\.net/v1/landing/archive(?:/\d{4}-\d{2}-\d{2})?/?$",
+    re.I,
+)
+CHECKERPROXY_ARCHIVE_BASE = "https://checkerproxy.net/v1/landing/archive"
+ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+
+def _is_checkerproxy_archive_url(url: str) -> bool:
+    return bool(CHECKERPROXY_ARCHIVE_RE.match((url or "").strip()))
 
 
 def _github_to_jsdelivr(url: str) -> str | None:
@@ -170,6 +181,87 @@ async def _fetch_paginated_source(session: aiohttp.ClientSession, name: str, url
     return {"name": name, "url": url, "ok": True, "count": len(all_lines), "attempts": pages, "error": None, "lines": all_lines}
 
 
+async def _fetch_checkerproxy_archive(session: aiohttp.ClientSession, name: str, url: str) -> dict:
+    """Fetch CheckerProxy archive index, then fetch each listed date sequentially."""
+    proto = SOURCE_PROTOCOL.get(name, "http")
+    index_url = CHECKERPROXY_ARCHIVE_BASE
+    index_text, last_err, index_attempts = "", "unknown error", 0
+
+    for attempt in range(1, 4):
+        index_attempts = attempt
+        t_lim = RETRY_TIMEOUTS[min(attempt - 1, len(RETRY_TIMEOUTS) - 1)]
+        try:
+            status, headers, text, blocked = await _safe_get(
+                session, index_url, aiohttp.ClientTimeout(total=t_lim, connect=min(8.0, t_lim / 2)),
+            )
+            if blocked:
+                last_err = "SSRF blocked (permanent)"; break
+            if status == 200 and text:
+                index_text = text; break
+            if status in PERMANENT_HTTP_ERRORS:
+                last_err = f"HTTP {status} (permanent)"; break
+            if status == 429:
+                ra = headers.get("Retry-After", "")
+                last_err = "HTTP 429 rate-limited"
+                if attempt < 3:
+                    await asyncio.sleep(min(float(ra) if str(ra).isdigit() else (1.5 * attempt), 8.0))
+                    continue
+            else:
+                last_err = text if status == 0 and text else f"HTTP {status}"
+        except asyncio.TimeoutError:
+            last_err = f"Timeout ({int(t_lim)}s)"
+        except aiohttp.ClientError as e:
+            last_err = f"ConnError: {type(e).__name__}"
+        except Exception as e:
+            last_err = str(e)[:80]
+        if attempt < 3:
+            await asyncio.sleep(min(5.0, (0.6 * (2 ** (attempt - 1))) + random.uniform(0.1, 0.5)))
+
+    if not index_text:
+        return {"name": name, "url": url, "ok": False, "count": 0, "attempts": max(1, index_attempts), "error": f"{last_err} (tried {max(1, index_attempts)}x)", "lines": []}
+
+    dates: list[str] = []
+    seen_dates: set[str] = set()
+    try:
+        payload = json.loads(index_text)
+        items = (payload.get("data") or {}).get("items") or []
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            d = str(item.get("date") or "").strip()
+            pc = item.get("proxyCount")
+            if isinstance(pc, (int, float)) and pc <= 0:
+                continue
+            if ISO_DATE_RE.match(d) and d not in seen_dates:
+                seen_dates.add(d)
+                dates.append(d)
+    except Exception as e:
+        return {"name": name, "url": url, "ok": False, "count": 0, "attempts": max(1, index_attempts), "error": f"archive JSON parse error: {str(e)[:60]}", "lines": []}
+
+    if not dates:
+        return {"name": name, "url": url, "ok": False, "count": 0, "attempts": max(1, index_attempts), "error": "empty archive date list", "lines": []}
+
+    all_lines, seen_proxies, fetched_dates = [], set(), 0
+    for idx, d in enumerate(dates):
+        date_url = f"{CHECKERPROXY_ARCHIVE_BASE}/{d}"
+        res = await _fetch_single_url(session, name, date_url, proto, max_attempts=3, use_cache_headers=False)
+        if res["ok"]:
+            fetched_dates += 1
+            for p in res["lines"]:
+                if p not in seen_proxies:
+                    seen_proxies.add(p)
+                    all_lines.append(p)
+        else:
+            last_err = res.get("error")
+        if idx + 1 < len(dates):
+            await asyncio.sleep(0.15)
+
+    if not all_lines:
+        return {"name": name, "url": url, "ok": False, "count": 0, "attempts": fetched_dates or index_attempts, "error": last_err or "empty archive responses", "lines": []}
+    SOURCE_LAST_COUNT[name] = len(all_lines)
+    return {"name": name, "url": url, "ok": True, "count": len(all_lines), "attempts": fetched_dates, "error": None, "lines": all_lines}
+
+
 def _schedule_source_cooldown(name: str, ok: bool, error: str | None = None):
     now = time.monotonic()
     if ok:
@@ -196,6 +288,8 @@ async def scrape_all_with_health_async(force: bool = False) -> tuple[set[str], l
 
     async def bounded(session, name, url):
         async with sem:
+            if _is_checkerproxy_archive_url(url):
+                return await _fetch_checkerproxy_archive(session, name, url)
             if "page" in parse_qs(urlparse(url).query):
                 return await _fetch_paginated_source(session, name, url, max_pages=50)
             return await _fetch_single_url(session, name, url, SOURCE_PROTOCOL.get(name, _infer_proto_from_url(url)), max_attempts=5, use_cache_headers=(not force))

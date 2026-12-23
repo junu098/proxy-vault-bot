@@ -231,6 +231,57 @@ class TestProxyVaultCore(unittest.TestCase):
         self.assertNotIn("{{", rendered)
         self.assertNotIn("{%", rendered)
 
+    def test_checkerproxy_archive_default_and_sequential_fetch(self):
+        import json
+        from sources_pkg import DEFAULT_SOURCES, SOURCE_LAST_COUNT
+        from sources_pkg.fetcher import _fetch_checkerproxy_archive, _is_checkerproxy_archive_url
+
+        self.assertIn("checkerproxy-archive", DEFAULT_SOURCES)
+        self.assertEqual(DEFAULT_SOURCES["checkerproxy-archive"], "https://checkerproxy.net/v1/landing/archive")
+        self.assertTrue(_is_checkerproxy_archive_url("https://checkerproxy.net/v1/landing/archive"))
+        self.assertTrue(_is_checkerproxy_archive_url("https://checkerproxy.net/v1/landing/archive/2026-12-23"))
+        self.assertFalse(_is_checkerproxy_archive_url("https://checkerproxy.net/api/archive"))
+
+        called_urls = []
+
+        async def fake_safe_get(_session, url, _timeout, _headers=None):
+            called_urls.append(url)
+            if url == "https://checkerproxy.net/v1/landing/archive":
+                body = json.dumps({
+                    "data": {
+                        "items": [
+                            {"date": "2026-12-23", "proxyCount": 2},
+                            {"date": "2026-12-22", "proxyCount": 0},
+                            {"date": "../evil", "proxyCount": 1},
+                            {"date": "2026-12-21", "proxyCount": 2},
+                            {"date": "2026-12-20", "proxyCount": 1},
+                        ]
+                    }
+                })
+                return 200, {}, body, False
+            if url.endswith("/2026-12-23"):
+                return 200, {}, json.dumps({"data": {"proxyList": ["1.2.3.4:8080", "5.6.7.8:3128"]}}), False
+            if url.endswith("/2026-12-21"):
+                return 404, {}, "", False
+            if url.endswith("/2026-12-20"):
+                return 200, {}, json.dumps({"data": {"proxyList": ["5.6.7.8:3128", "9.10.11.12:1080"]}}), False
+            return 404, {}, "", False
+
+        with patch("sources_pkg.fetcher._safe_get", new=fake_safe_get), \
+             patch("sources_pkg.fetcher.asyncio.sleep", new=AsyncMock(return_value=None)):
+            res = asyncio.run(_fetch_checkerproxy_archive(None, "checkerproxy-archive", DEFAULT_SOURCES["checkerproxy-archive"]))
+
+        self.assertTrue(res["ok"])
+        self.assertEqual(called_urls, [
+            "https://checkerproxy.net/v1/landing/archive",
+            "https://checkerproxy.net/v1/landing/archive/2026-12-23",
+            "https://checkerproxy.net/v1/landing/archive/2026-12-21",
+            "https://checkerproxy.net/v1/landing/archive/2026-12-20",
+        ])
+        self.assertEqual(res["count"], 3)
+        self.assertEqual(SOURCE_LAST_COUNT["checkerproxy-archive"], 3)
+        self.assertEqual(res["lines"], ["http://1.2.3.4:8080", "http://5.6.7.8:3128", "http://9.10.11.12:1080"])
+
 
 if __name__ == "__main__":
     unittest.main()

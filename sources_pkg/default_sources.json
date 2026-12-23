@@ -29,5 +29,6 @@
   "proxmint-elite": {"url": "https://raw.githubusercontent.com/proxmint/free-proxy-list/main/proxies/elite.txt", "proto": "http"},
   "reservedbytes-http": {"url": "https://raw.githubusercontent.com/reservedbytes/proxyscraper/proxies/http.txt", "proto": "http"},
   "reservedbytes-socks": {"url": "https://raw.githubusercontent.com/reservedbytes/proxyscraper/proxies/socks.txt", "proto": "socks5"},
-  "stormsia-json": {"url": "https://raw.githubusercontent.com/stormsia/proxy-list/main/data/proxies.json", "proto": "http"}
+  "stormsia-json": {"url": "https://raw.githubusercontent.com/stormsia/proxy-list/main/data/proxies.json", "proto": "http"},
+  "checkerproxy-archive": {"url": "https://checkerproxy.net/v1/landing/archive", "proto": "http"}
 }
