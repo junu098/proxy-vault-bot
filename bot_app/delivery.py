@@ -76,7 +76,8 @@ async def fetch_proxies_with_channel_fallback(
             raw_text = await asyncio.to_thread(tmp_file.read_text, "utf-8", "ignore")
             for line in raw_text.splitlines():
                 p = line.strip()
-                if not p or p in seen:
+                # Defense-in-depth: skip comments and never leak user:pass proxies into public delivery
+                if not p or p.startswith("#") or "@" in p.split("://", 1)[-1] or p in seen:
                     continue
                 if proto and proto != "any" and proxy_proto(p) != proto.lower():
                     continue

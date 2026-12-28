@@ -5,11 +5,13 @@ import binascii
 import csv
 import html
 import io
+import ipaddress
 import json
 import re
 from urllib.parse import quote
 
 VALID_PROTOS = ("http", "https", "socks4", "socks5")
+_CGNAT_NET = ipaddress.IPv4Network("100.64.0.0/10")
 
 IPV4_PORT_RE = re.compile(r"(?:(?P<scheme>https?|socks[45])://)?(?P<ip>\d{1,3}(?:\.\d{1,3}){3}):(?P<port>\d{1,5})", re.I)
 IPV6_PORT_RE = re.compile(r"(?:(?P<scheme>https?|socks[45])://)?\[(?P<ip>[0-9a-fA-F:]+)\]:(?P<port>\d{1,5})", re.I)
@@ -58,16 +60,20 @@ def normalize_proto(proto: str | None, fallback: str = "http") -> str:
 
 
 def _valid_ipv4(ip: str) -> bool:
-    parts = ip.split(".")
-    if len(parts) != 4:
+    try:
+        addr = ipaddress.IPv4Address(ip)
+    except ValueError:
         return False
-    for p in parts:
-        if not p.isdigit():
-            return False
-        n = int(p)
-        if n < 0 or n > 255:
-            return False
-    return parts[0] not in ("0", "127")
+    if addr in _CGNAT_NET:
+        return False
+    return not (
+        addr.is_private
+        or addr.is_loopback
+        or addr.is_link_local
+        or addr.is_reserved
+        or addr.is_multicast
+        or addr.is_unspecified
+    )
 
 
 def _valid_port(port: str) -> bool:

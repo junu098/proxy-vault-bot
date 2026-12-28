@@ -68,9 +68,18 @@ async def handle_auth_callback(query, ctx, data: str) -> bool:
             return True
         try:
             with open(tmp_path, "rb") as fh:
-                await ctx.app.bot.send_document(
+                sent_msg = await ctx.app.bot.send_document(
                     chat_id=ctx.file_channel_id, document=fh, filename="private_auth_vault.txt",
                     caption=f"🔐 Private Auth Vault backup ({count} proxies)",
+                )
+            if sent_msg and getattr(sent_msg, "message_id", 0):
+                fid = sent_msg.document.file_id if getattr(sent_msg, "document", None) else ""
+                await asyncio.to_thread(
+                    ctx.db.register_auth_channel_msg,
+                    str(ctx.file_channel_id),
+                    int(sent_msg.message_id),
+                    fid,
+                    "doc",
                 )
             await safe_edit(query, "✅ Sent Auth Vault to Archive Channel.", reply_markup=admin_auth_kb())
         except Exception as e:

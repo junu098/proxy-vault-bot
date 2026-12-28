@@ -16,6 +16,7 @@ from checker_v2 import check_stream_async, lookup_country_code_sync, proxy_proto
 from config import DATA_DIR, utc_today_str
 from worker_pkg import (
     COUNTRY_NAMES,
+    STATE,
     delete_channel_archive_entries,
     get_all_channel_archive_entries,
     register_channel_archive,
@@ -263,6 +264,25 @@ async def run_archive_cleanup(ctx: AppContext, reason: str = "manual") -> dict:
             pass
         if not entries and not auth_msgs:
             return {"status": "empty", "message": "No archived files tracked yet."}
+
+        was_paused = bool(STATE.get("paused", False))
+        if not was_paused:
+            STATE["paused"] = True
+            logger.info("[ARCHIVE_CLEANUP] paused scraper during cleanup")
+
+        try:
+            return await _run_archive_cleanup_body(ctx, notifier, entries, auth_msgs, reason)
+        finally:
+            if not was_paused:
+                STATE["paused"] = False
+                logger.info("[ARCHIVE_CLEANUP] resumed scraper after cleanup")
+
+
+async def _run_archive_cleanup_body(
+    ctx: AppContext, notifier: TelegramNotifier, entries: list[dict], auth_msgs: list[dict], reason: str
+) -> dict:
+        file_cid = ctx.file_channel_id
+        logger = ctx.logger
 
         if not entries and auth_msgs:
             auth_res = await _cleanup_private_auth_archive(ctx, notifier)

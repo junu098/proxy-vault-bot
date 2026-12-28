@@ -28,6 +28,17 @@ class AuthRepoMixin:
         with self._lock:
             for it in updates:
                 self._conn.execute(
+                    "INSERT OR IGNORE INTO auth_vault(proxy, proto, country, country_name, discovered_at) "
+                    "VALUES (?, ?, ?, ?, ?)",
+                    (
+                        it["proxy"],
+                        it.get("proto", "HTTP"),
+                        it.get("cc", "XX"),
+                        it.get("country", "Unknown"),
+                        now,
+                    ),
+                )
+                self._conn.execute(
                     """
                     UPDATE auth_vault SET is_alive=?, country=?, country_name=?, proto=?,
                         label=?, capacity=?, latency_ms=?, checked_at=? WHERE proxy=?

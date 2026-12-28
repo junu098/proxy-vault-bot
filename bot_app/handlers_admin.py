@@ -168,6 +168,8 @@ async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 def _match_archive_category(filename: str) -> str | None:
     fname = (filename or "").upper()
+    if "AUTH" in fname or "PRIVATE" in fname:
+        return None
     return next((c for c in CLEAN_PRIORITY + ["TOXIC"] if c in fname), None)
 
 
@@ -212,7 +214,7 @@ async def document_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             origin = getattr(update.message, "forward_origin", None)
             if origin is not None and getattr(origin, "type", None) == "channel":
                 orig_chat = getattr(origin, "chat", None)
-                if orig_chat is not None:
+                if orig_chat is not None and ctx.file_channel_id and str(orig_chat.id) == str(ctx.file_channel_id):
                     orig_cid = str(orig_chat.id)
                     orig_mid = int(getattr(origin, "message_id", 0) or 0)
             await asyncio.to_thread(
