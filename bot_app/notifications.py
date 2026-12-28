@@ -5,7 +5,7 @@ import io
 from pathlib import Path
 
 from telegram.constants import ParseMode
-from telegram.error import RetryAfter
+from telegram.error import NetworkError, RetryAfter, TimedOut
 
 from bot_app.constants import esc
 from bot_app.context import AppContext
@@ -60,17 +60,33 @@ class TelegramNotifier:
         self.ctx = ctx
 
     async def _send_document_with_retry(self, chat_id, doc_path: Path, filename: str, caption: str):
-        for attempt in range(2):
+        attempt = 0
+        while True:
+            attempt += 1
             try:
                 with open(doc_path, "rb") as fh:
                     return await self.ctx.app.bot.send_document(
-                        chat_id=chat_id, document=fh, filename=filename, caption=caption
+                        chat_id=chat_id,
+                        document=fh,
+                        filename=filename,
+                        caption=caption,
+                        connect_timeout=30.0,
+                        read_timeout=120.0,
+                        write_timeout=120.0,
+                        pool_timeout=30.0,
                     )
             except RetryAfter as e:
-                if attempt == 0:
-                    await asyncio.sleep(float(e.retry_after) + 0.5)
-                    continue
-                raise
+                wait = max(1.0, float(e.retry_after) + 1.0)
+                self.ctx.logger.warning(
+                    f"[UPLOAD_RETRY] {filename} attempt {attempt} flood-controlled; retrying in {wait:.0f}s"
+                )
+                await asyncio.sleep(wait)
+            except (TimedOut, NetworkError) as e:
+                wait = min(30.0, 3.0 * attempt)
+                self.ctx.logger.warning(
+                    f"[UPLOAD_RETRY] {filename} attempt {attempt} failed ({type(e).__name__}); retrying in {wait:.0f}s"
+                )
+                await asyncio.sleep(wait)
 
     async def send_owner_batch(self, filename: str, content: bytes, caption: str) -> bool:
         if not self.ctx.owner_id or not self.ctx.app:
