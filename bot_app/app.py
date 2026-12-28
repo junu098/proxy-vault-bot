@@ -20,6 +20,7 @@ from bot_app.context import AppContext, get_ctx
 from bot_app.handlers_admin import (
     auth_cmd,
     broadcast_cmd,
+    channel_document_handler,
     document_handler,
     handle_admin_callback,
     pause_cmd,
@@ -217,5 +218,6 @@ def main():
     app.add_handler(CallbackQueryHandler(_button_router))
     app.add_handler(MessageHandler(private_only & filters.TEXT & ~filters.COMMAND, text_handler))
     app.add_handler(MessageHandler(private_only & filters.Document.ALL, document_handler))
+    app.add_handler(MessageHandler(filters.UpdateType.CHANNEL_POST & filters.Document.ALL, channel_document_handler))
 
     app.run_polling(drop_pending_updates=True, bootstrap_retries=-1, timeout=10)

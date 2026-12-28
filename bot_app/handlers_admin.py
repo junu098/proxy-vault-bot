@@ -166,19 +166,71 @@ async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
 
+def _match_archive_category(filename: str) -> str | None:
+    fname = (filename or "").upper()
+    return next((c for c in CLEAN_PRIORITY + ["TOXIC"] if c in fname), None)
+
+
+async def channel_document_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Auto-indexes documents posted directly into FILE_CHANNEL_ID."""
+    msg = update.channel_post
+    if not msg or not msg.document or not msg.chat:
+        return
+    ctx = get_ctx(context)
+    if not ctx.file_channel_id or str(msg.chat.id) != str(ctx.file_channel_id):
+        return
+    doc = msg.document
+    matched_cat = _match_archive_category(doc.file_name or "")
+    if not matched_cat or not doc.file_id:
+        return
+    await asyncio.to_thread(
+        register_channel_archive,
+        doc.file_id,
+        matched_cat,
+        utc_today_str(),
+        0,
+        doc.file_name or "",
+        int(msg.message_id or 0),
+        str(msg.chat.id),
+    )
+    ctx.logger.info(f"[ARCHIVE_INDEX] indexed channel post msg={msg.message_id} cat={matched_cat} file={doc.file_name}")
+
+
 async def document_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not update.message or not update.message.document:
         return
-    if not get_ctx(context).is_owner(update.effective_user.id):
+    ctx = get_ctx(context)
+    if not ctx.is_owner(update.effective_user.id):
         return
     ud, doc = context.user_data, update.message.document
 
     if not ud.get("awaiting_source_add"):
-        fname = (doc.file_name or "").upper()
-        matched_cat = next((c for c in CLEAN_PRIORITY + ["TOXIC"] if c in fname), None)
+        matched_cat = _match_archive_category(doc.file_name or "")
         if matched_cat and doc.file_id:
-            await asyncio.to_thread(register_channel_archive, doc.file_id, matched_cat, utc_today_str(), 0, doc.file_name or "")
-            await update.message.reply_text(f"☁️ Indexed <code>{esc(doc.file_name)}</code> under <b>{friendly_tier(matched_cat)}</b> archive.", parse_mode=ParseMode.HTML, reply_markup=admin_home_kb())
+            orig_mid = 0
+            orig_cid = ""
+            origin = getattr(update.message, "forward_origin", None)
+            if origin is not None and getattr(origin, "type", None) == "channel":
+                orig_chat = getattr(origin, "chat", None)
+                if orig_chat is not None:
+                    orig_cid = str(orig_chat.id)
+                    orig_mid = int(getattr(origin, "message_id", 0) or 0)
+            await asyncio.to_thread(
+                register_channel_archive,
+                doc.file_id,
+                matched_cat,
+                utc_today_str(),
+                0,
+                doc.file_name or "",
+                orig_mid,
+                orig_cid,
+            )
+            mid_note = f" (msg <code>{orig_mid}</code>)" if orig_mid else ""
+            await update.message.reply_text(
+                f"☁️ Indexed <code>{esc(doc.file_name)}</code> under <b>{friendly_tier(matched_cat)}</b> archive{mid_note}.",
+                parse_mode=ParseMode.HTML,
+                reply_markup=admin_home_kb(),
+            )
         return
 
     if (doc.file_size or 0) > 2 * 1024 * 1024:
