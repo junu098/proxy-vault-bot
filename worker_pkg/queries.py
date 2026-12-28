@@ -27,12 +27,23 @@ def record_user_usage(user_id: int, total_used: int, elite_used: int):
     get_db().add_user_usage(_today(), user_id, max(0, total_used), max(0, elite_used))
 
 
-def register_channel_archive(file_id: str, category: str, date_str: str, count: int, filename: str = ""):
-    get_db().register_archive(file_id, category, date_str, count, filename)
+def register_channel_archive(
+    file_id: str, category: str, date_str: str, count: int,
+    filename: str = "", message_id: int = 0, chat_id: str = "",
+):
+    get_db().register_archive(file_id, category, date_str, count, filename, message_id=message_id, chat_id=chat_id)
 
 
 def get_channel_archive_entries(category: Optional[str] = None) -> list[dict]:
     return get_db().get_archive_entries(category)
+
+
+def get_all_channel_archive_entries() -> list[dict]:
+    return get_db().get_all_archive_entries()
+
+
+def delete_channel_archive_entries(file_ids: list[str]) -> int:
+    return get_db().delete_archive_entries(file_ids)
 
 
 def list_countries() -> list[str]:

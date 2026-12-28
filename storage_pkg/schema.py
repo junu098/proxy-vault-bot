@@ -75,6 +75,8 @@ SCHEMA_SQL = """
         date TEXT NOT NULL,
         count INTEGER NOT NULL DEFAULT 0,
         filename TEXT NOT NULL DEFAULT '',
+        message_id INTEGER NOT NULL DEFAULT 0,
+        chat_id TEXT NOT NULL DEFAULT '',
         created_at REAL NOT NULL
     );
     CREATE INDEX IF NOT EXISTS idx_archive_cat_date
@@ -106,6 +108,12 @@ class DBBase:
             conn.execute("PRAGMA temp_store=MEMORY;")
             conn.execute("PRAGMA cache_size=-16000;")
             conn.executescript(SCHEMA_SQL)
+            # Safe idempotent migration for existing databases missing message_id/chat_id
+            cols = {r[1] for r in conn.execute("PRAGMA table_info(channel_archive)").fetchall()}
+            if "message_id" not in cols:
+                conn.execute("ALTER TABLE channel_archive ADD COLUMN message_id INTEGER NOT NULL DEFAULT 0")
+            if "chat_id" not in cols:
+                conn.execute("ALTER TABLE channel_archive ADD COLUMN chat_id TEXT NOT NULL DEFAULT ''")
             conn.commit()
             self._conn = conn
 

@@ -14,6 +14,7 @@ from telegram.ext import (
     filters,
 )
 
+from bot_app.archive_cleanup import run_weekly_archive_cleanup_forever
 from bot_app.constants import is_admin_callback, safe_edit
 from bot_app.context import AppContext, get_ctx
 from bot_app.handlers_admin import (
@@ -169,6 +170,7 @@ def main():
 
         bg_tasks.append(asyncio.create_task(_supervised_scraper()))
         bg_tasks.append(asyncio.create_task(run_rechecker_forever(logger)))
+        bg_tasks.append(asyncio.create_task(run_weekly_archive_cleanup_forever(ctx, logger)))
 
     async def post_shutdown(_application: Application):
         for t in bg_tasks:

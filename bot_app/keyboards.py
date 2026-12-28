@@ -214,6 +214,7 @@ def owner_channel_kb() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup([
         [InlineKeyboardButton("📊 Post Progress → Log Group", callback_data="ch_post_progress")],
         [InlineKeyboardButton("📦 Post Summary → Archive Channel", callback_data="ch_post_summary")],
+        [InlineKeyboardButton("🧹 Clean & Combine Archive", callback_data="ch_cleanup_archive")],
         [
             InlineKeyboardButton("📢 Custom Log Post", callback_data="ch_broadcast"),
             InlineKeyboardButton("🧪 Test Targets", callback_data="ch_test"),

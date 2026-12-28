@@ -104,13 +104,17 @@ class MetaRepoMixin:
             self._conn.execute("DELETE FROM user_quotas WHERE day < ?", (day,))
             self._conn.commit()
 
-    def register_archive(self, file_id: str, category: str, date_str: str, count: int, filename: str = ""):
+    def register_archive(
+        self, file_id: str, category: str, date_str: str, count: int,
+        filename: str = "", message_id: int = 0, chat_id: str = "",
+    ):
         if not file_id or not category:
             return
         with self._lock:
             self._conn.execute(
-                "INSERT OR IGNORE INTO channel_archive(file_id, category, date, count, filename, created_at) VALUES(?, ?, ?, ?, ?, ?)",
-                (file_id, category.upper(), date_str, int(count), filename, time.time()),
+                "INSERT OR REPLACE INTO channel_archive(file_id, category, date, count, filename, message_id, chat_id, created_at) "
+                "VALUES(?, ?, ?, ?, ?, ?, ?, ?)",
+                (file_id, category.upper(), date_str, int(count), filename, int(message_id or 0), str(chat_id or ""), time.time()),
             )
             self._conn.commit()
 
@@ -120,13 +124,37 @@ class MetaRepoMixin:
                 order_case = " ".join(f"WHEN '{cat}' THEN {i}" for i, cat in enumerate(CLEAN_PRIORITY))
                 placeholders = ",".join("?" * len(CLEAN_PRIORITY))
                 rows = self._conn.execute(
-                    f"SELECT file_id, category, date, count, filename FROM channel_archive "
+                    f"SELECT file_id, category, date, count, filename, message_id, chat_id FROM channel_archive "
                     f"WHERE category IN ({placeholders}) ORDER BY CASE category {order_case} ELSE 99 END ASC, date DESC, created_at DESC",
                     CLEAN_PRIORITY,
                 ).fetchall()
             else:
                 rows = self._conn.execute(
-                    "SELECT file_id, category, date, count, filename FROM channel_archive WHERE category = ? ORDER BY date DESC, created_at DESC",
+                    "SELECT file_id, category, date, count, filename, message_id, chat_id FROM channel_archive "
+                    "WHERE category = ? ORDER BY date DESC, created_at DESC",
                     (category.upper(),),
                 ).fetchall()
             return [dict(r) for r in rows]
+
+    def get_all_archive_entries(self) -> list[dict]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT file_id, category, date, count, filename, message_id, chat_id, created_at "
+                "FROM channel_archive ORDER BY created_at ASC"
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def delete_archive_entries(self, file_ids: list[str]) -> int:
+        if not file_ids:
+            return 0
+        removed = 0
+        with self._lock:
+            for i in range(0, len(file_ids), 800):
+                chunk = file_ids[i : i + 800]
+                placeholders = ",".join("?" * len(chunk))
+                cur = self._conn.execute(
+                    f"DELETE FROM channel_archive WHERE file_id IN ({placeholders})", chunk
+                )
+                removed += cur.rowcount
+            self._conn.commit()
+        return removed

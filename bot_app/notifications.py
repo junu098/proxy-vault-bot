@@ -239,7 +239,14 @@ class TelegramNotifier:
                             uploaded_files += 1
                             if sent_msg and sent_msg.document:
                                 await asyncio.to_thread(
-                                    register_channel_archive, sent_msg.document.file_id, cat, day_str, chunk_lines, chunk_name
+                                    register_channel_archive,
+                                    sent_msg.document.file_id,
+                                    cat,
+                                    day_str,
+                                    chunk_lines,
+                                    chunk_name,
+                                    int(getattr(sent_msg, "message_id", 0) or 0),
+                                    str(file_cid),
                                 )
                         except Exception as e:
                             failed_files += 1

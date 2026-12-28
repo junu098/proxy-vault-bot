@@ -341,6 +341,113 @@ class TestProxyVaultCore(unittest.TestCase):
             lp.STATE["owner_batch"] = orig_batch
             lp.STATE["owner_batch_num"] = orig_num
 
+    def test_archive_cleanup_schema_and_upload_before_delete(self):
+        from bot_app import archive_cleanup as ac
+        from storage_pkg import VaultDB
+        import config
+
+        db = VaultDB(Path("data") / "test_archive.db")
+        db.register_archive("old_f1", "ELITE-RESIDENTIAL", "2026-12-20", 2, "old1.txt", message_id=101, chat_id="-100999")
+        db.register_archive("old_f2", "TOXIC", "2026-12-21", 1, "old2.txt", message_id=102, chat_id="-100999")
+        all_entries = db.get_all_archive_entries()
+        self.assertEqual(len(all_entries), 2)
+        self.assertEqual({e["message_id"] for e in all_entries}, {101, 102})
+        self.assertEqual(db.delete_archive_entries(["old_f1"]), 1)
+        self.assertEqual([e["file_id"] for e in db.get_all_archive_entries()], ["old_f2"])
+        db.close()
+
+        class FakeTGFile:
+            def __init__(self, payload: str):
+                self.payload = payload
+
+            async def download_to_drive(self, custom_path: str):
+                Path(custom_path).write_text(self.payload, encoding="utf-8")
+
+        class FakeDoc:
+            def __init__(self, fid: str):
+                self.file_id = fid
+
+        class FakeSentMsg:
+            def __init__(self, mid: int, fid: str):
+                self.message_id = mid
+                self.document = FakeDoc(fid)
+
+        call_order = []
+
+        class FakeBot:
+            def __init__(self, fail_upload: bool = False):
+                self.fail_upload = fail_upload
+                self.deleted = []
+
+            async def get_file(self, file_id: str):
+                return FakeTGFile("http://1.2.3.4:8080\nhttp://5.6.7.8:8080\n")
+
+            async def send_document(self, **kwargs):
+                call_order.append("upload")
+                if self.fail_upload:
+                    raise RuntimeError("upload boom")
+                return FakeSentMsg(501, "new_f1")
+
+            async def delete_message(self, chat_id, message_id):
+                call_order.append("delete")
+                self.deleted.append((chat_id, message_id))
+
+        class FakeCtx:
+            def __init__(self, bot):
+                self.app = type("A", (), {"bot": bot})()
+                self.file_channel_id = "-100999"
+                self.owner_id = 1
+                self.logger = config.setup_logging()
+                self.db = type("D", (), {"set_setting": lambda *_: None, "get_setting": lambda *_a: 0.0})()
+
+        async def fake_check_stream(proxies, on_result=None, **_kw):
+            if on_result:
+                await on_result({"proxy": "http://1.2.3.4:8080", "label": "ELITE-RESIDENTIAL"})
+            return len(proxies), 1
+
+        old_entries = [
+            {"file_id": "old_f1", "category": "ELITE-RESIDENTIAL", "date": "2026-12-20", "count": 2, "message_id": 101, "chat_id": "-100999"}
+        ]
+
+        # 1) Upload failure: MUST NOT delete old messages or rows
+        fail_bot = FakeBot(fail_upload=True)
+        with patch.object(ac, "get_all_channel_archive_entries", return_value=old_entries), \
+             patch.object(ac, "check_stream_async", side_effect=fake_check_stream), \
+             patch.object(ac, "register_channel_archive") as mock_reg, \
+             patch.object(ac, "delete_channel_archive_entries") as mock_del:
+            res_fail = asyncio.run(ac.run_archive_cleanup(FakeCtx(fail_bot), reason="test"))
+        self.assertEqual(res_fail["status"], "upload_failed")
+        self.assertEqual(fail_bot.deleted, [])
+        mock_reg.assert_not_called()
+        mock_del.assert_not_called()
+
+        # 2) Success: uploads BEFORE deleting old message and removes old DB row
+        call_order.clear()
+        ok_bot = FakeBot(fail_upload=False)
+        with patch.object(ac, "get_all_channel_archive_entries", return_value=old_entries), \
+             patch.object(ac, "check_stream_async", side_effect=fake_check_stream), \
+             patch.object(ac, "register_channel_archive") as mock_reg, \
+             patch.object(ac, "delete_channel_archive_entries") as mock_del:
+            res_ok = asyncio.run(ac.run_archive_cleanup(FakeCtx(ok_bot), reason="test"))
+        self.assertEqual(res_ok["status"], "ok")
+        self.assertEqual(call_order, ["upload", "delete"])
+        self.assertEqual(ok_bot.deleted, [("-100999", 101)])
+        mock_reg.assert_called_once()
+        mock_del.assert_called_once_with(["old_f1"])
+
+        # 3) Zero alive: aborts safely and keeps old files untouched
+        async def fake_check_none(proxies, on_result=None, **_kw):
+            return len(proxies), 0
+
+        none_bot = FakeBot(fail_upload=False)
+        with patch.object(ac, "get_all_channel_archive_entries", return_value=old_entries), \
+             patch.object(ac, "check_stream_async", side_effect=fake_check_none), \
+             patch.object(ac, "delete_channel_archive_entries") as mock_del:
+            res_none = asyncio.run(ac.run_archive_cleanup(FakeCtx(none_bot), reason="test"))
+        self.assertEqual(res_none["status"], "no_alive")
+        self.assertEqual(none_bot.deleted, [])
+        mock_del.assert_not_called()
+
     def test_web_server_fail_closed_and_template(self):
         import web_server
         ok, code, _ = web_server._check_logs_auth(type("R", (), {"headers": {}})(), "", False)

@@ -5,6 +5,7 @@ import asyncio
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.constants import ParseMode
 
+from bot_app.archive_cleanup import format_cleanup_report, is_cleanup_running, run_archive_cleanup
 from bot_app.constants import PERM_DEAD_RE, clear_awaiting_flags, esc, friendly_tg_error, safe_edit
 from bot_app.formatters import format_channel_progress, sources_list_view
 from bot_app.keyboards import cancel_kb, owner_channel_kb, owner_sources_kb, sources_remove_kb
@@ -54,6 +55,38 @@ async def handle_routing_and_sources(query, ctx, ud: dict, data: str) -> bool:
         await safe_edit(query, "⏳ Uploading daily summary to Archive Channel…")
         ok = await notifier.on_summary(await asyncio.to_thread(build_summary))
         await safe_edit(query, "✅ Daily summary uploaded to Archive Channel!" if ok else "❌ Failed to post summary (check bot permissions).", reply_markup=owner_channel_kb())
+        return True
+
+    if data == "ch_cleanup_archive":
+        if not ctx.file_channel_id:
+            await safe_edit(query, "⚠️ <code>FILE_CHANNEL_ID</code> is not set.", parse_mode=ParseMode.HTML, reply_markup=owner_channel_kb())
+            return True
+        if is_cleanup_running():
+            await safe_edit(query, "⏳ Archive cleanup &amp; combine is already running. I'll send you the report when it finishes.", parse_mode=ParseMode.HTML, reply_markup=owner_channel_kb())
+            return True
+        await safe_edit(
+            query,
+            "🧹 <b>Started Archive Cleanup &amp; Combine</b>\n\n"
+            "Downloading all archived files, re-testing proxies, uploading combined alive-only files, "
+            "and deleting old files only if every new upload succeeds.\n\n"
+            "<i>I'll message you when it's done.</i>",
+            parse_mode=ParseMode.HTML,
+            reply_markup=owner_channel_kb(),
+        )
+
+        async def _run_manual_cleanup():
+            res = await run_archive_cleanup(ctx, reason="manual")
+            if ctx.owner_id and ctx.app:
+                try:
+                    await ctx.app.bot.send_message(
+                        chat_id=ctx.owner_id,
+                        text=format_cleanup_report(res),
+                        parse_mode=ParseMode.HTML,
+                    )
+                except Exception:
+                    pass
+
+        asyncio.create_task(_run_manual_cleanup())
         return True
 
     if data == "ch_test":
