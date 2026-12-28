@@ -52,7 +52,7 @@ class Settings(BaseSettings):
     port: int = Field(default=8000, alias="PORT")
 
     # Checker tuning (conservative defaults so Telegram polling stays responsive on small instances)
-    check_concurrency: int = Field(default=60, ge=10, le=500, alias="CHECK_CONCURRENCY")
+    check_concurrency: int = Field(default=40, ge=10, le=500, alias="CHECK_CONCURRENCY")
     user_check_concurrency: int = Field(default=25, ge=5, le=100, alias="USER_CHECK_CONCURRENCY")
     dnsbl_concurrency: int = Field(default=12, ge=5, le=150, alias="DNSBL_CONCURRENCY")
     ptr_concurrency: int = Field(default=12, ge=5, le=150, alias="PTR_CONCURRENCY")
@@ -65,7 +65,7 @@ class Settings(BaseSettings):
     echo_url: Optional[str] = Field(default=None, alias="ECHO_URL")
 
     # Periodic re-checker (keeps verified pool fresh by pruning dead proxies)
-    recheck_interval_seconds: int = Field(default=900, ge=60, le=86400, alias="RECHECK_INTERVAL_SECONDS")
+    recheck_interval_seconds: int = Field(default=1800, ge=60, le=86400, alias="RECHECK_INTERVAL_SECONDS")
     recheck_batch_size: int = Field(default=150, ge=10, le=1000, alias="RECHECK_BATCH_SIZE")
     recheck_min_age_seconds: int = Field(default=1200, ge=60, le=86400, alias="RECHECK_MIN_AGE_SECONDS")
 

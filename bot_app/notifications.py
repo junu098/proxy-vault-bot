@@ -95,7 +95,14 @@ class TelegramNotifier:
             bio = io.BytesIO(content)
             bio.name = filename
             await self.ctx.app.bot.send_document(
-                chat_id=self.ctx.owner_id, document=bio, filename=filename, caption=caption
+                chat_id=self.ctx.owner_id,
+                document=bio,
+                filename=filename,
+                caption=caption,
+                connect_timeout=30.0,
+                read_timeout=120.0,
+                write_timeout=120.0,
+                pool_timeout=30.0,
             )
             return True
         except Exception as e:

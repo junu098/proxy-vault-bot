@@ -20,3 +20,7 @@ services:
         sync: false
       - key: PORT
         value: "8000"
+      - key: CHECK_CONCURRENCY
+        value: "40"
+      - key: RECHECK_INTERVAL_SECONDS
+        value: "1800"
