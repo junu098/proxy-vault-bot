@@ -22,7 +22,7 @@ from worker_pkg import (
     verify_auth_items_async,
 )
 
-CLEANUP_INTERVAL_SECONDS = 7 * 24 * 60 * 60  # 1 week
+CLEANUP_INTERVAL_SECONDS = 36 * 60 * 60  # 36 hours (stays inside Telegram's 48h bot delete window)
 _LAST_CLEANUP_SETTING_KEY = "last_archive_cleanup_ts"
 _TMP_CLEANUP_DIR = DATA_DIR / "tmp_cleanup"
 
@@ -509,13 +509,13 @@ def format_cleanup_report(res: dict) -> str:
 
 
 async def run_weekly_archive_cleanup_forever(ctx: AppContext, logger: logging.Logger):
-    """Checks hourly and triggers archive cleanup & combine once every 7 days."""
+    """Checks hourly and triggers archive cleanup & combine every 36 hours (inside Telegram's 48h delete window)."""
     await asyncio.sleep(30)
     last_ts = await asyncio.to_thread(_get_last_cleanup_ts, ctx)
     if last_ts <= 0:
-        # First boot: start the 7-day clock now instead of immediately re-testing on deploy
+        # First boot: start the 36-hour clock now instead of immediately re-testing on deploy
         await asyncio.to_thread(_set_last_cleanup_ts, ctx, time.time())
-        logger.info("[ARCHIVE_CLEANUP] weekly timer initialized (next run in 7 days)")
+        logger.info("[ARCHIVE_CLEANUP] auto-cleanup timer initialized (next run in 36 hours)")
 
     while True:
         try:
@@ -524,7 +524,7 @@ async def run_weekly_archive_cleanup_forever(ctx: AppContext, logger: logging.Lo
                 continue
             last_ts = await asyncio.to_thread(_get_last_cleanup_ts, ctx)
             if (time.time() - last_ts) >= CLEANUP_INTERVAL_SECONDS:
-                res = await run_archive_cleanup(ctx, reason="weekly")
+                res = await run_archive_cleanup(ctx, reason="auto-36h")
                 if ctx.owner_id and res.get("status") not in ("empty", "busy", "no_channel"):
                     try:
                         await ctx.app.bot.send_message(
