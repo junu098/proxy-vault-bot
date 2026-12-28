@@ -158,3 +158,39 @@ class MetaRepoMixin:
                 removed += cur.rowcount
             self._conn.commit()
         return removed
+
+    def register_auth_channel_msg(
+        self, chat_id: str, message_id: int, file_id: str = "", kind: str = "notice"
+    ):
+        if not chat_id or int(message_id or 0) <= 0:
+            return
+        with self._lock:
+            self._conn.execute(
+                "INSERT OR REPLACE INTO auth_channel_msgs(chat_id, message_id, file_id, kind, created_at) "
+                "VALUES(?, ?, ?, ?, ?)",
+                (str(chat_id), int(message_id), str(file_id or ""), str(kind or "notice"), time.time()),
+            )
+            self._conn.commit()
+
+    def get_auth_channel_msgs(self) -> list[dict]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT id, chat_id, message_id, file_id, kind, created_at "
+                "FROM auth_channel_msgs ORDER BY created_at ASC"
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def delete_auth_channel_msgs(self, row_ids: list[int]) -> int:
+        if not row_ids:
+            return 0
+        removed = 0
+        with self._lock:
+            for i in range(0, len(row_ids), 800):
+                chunk = [int(x) for x in row_ids[i : i + 800]]
+                placeholders = ",".join("?" * len(chunk))
+                cur = self._conn.execute(
+                    f"DELETE FROM auth_channel_msgs WHERE id IN ({placeholders})", chunk
+                )
+                removed += cur.rowcount
+            self._conn.commit()
+        return removed

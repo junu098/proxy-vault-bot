@@ -86,6 +86,16 @@ SCHEMA_SQL = """
         key TEXT PRIMARY KEY,
         value TEXT NOT NULL
     );
+
+    CREATE TABLE IF NOT EXISTS auth_channel_msgs (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        chat_id TEXT NOT NULL,
+        message_id INTEGER NOT NULL,
+        file_id TEXT NOT NULL DEFAULT '',
+        kind TEXT NOT NULL DEFAULT 'notice',
+        created_at REAL NOT NULL,
+        UNIQUE(chat_id, message_id)
+    );
 """
 
 

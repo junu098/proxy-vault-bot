@@ -448,6 +448,82 @@ class TestProxyVaultCore(unittest.TestCase):
         self.assertEqual(none_bot.deleted, [])
         mock_del.assert_not_called()
 
+    def test_private_auth_cleanup_isolated_and_deletes_notices(self):
+        from bot_app import archive_cleanup as ac
+        from bot_app.notifications import TelegramNotifier
+        from storage_pkg import VaultDB
+        import config
+
+        db = VaultDB(Path("data") / "test_auth_cleanup.db")
+        db.register_auth_channel_msg("-100999", 201, "", "notice")
+        db.register_auth_channel_msg("-100999", 202, "auth_old_doc", "doc")
+        self.assertEqual(len(db.get_auth_channel_msgs()), 2)
+        # Ensure auth messages never appear in public channel_archive
+        self.assertEqual(db.get_all_archive_entries(), [])
+
+        class FakeTGFile:
+            async def download_to_drive(self, custom_path: str):
+                Path(custom_path).write_text(
+                    "socks5://user1:pass1@1.2.3.4:1080\nsocks5://dead:dead@5.6.7.8:1080\n",
+                    encoding="utf-8",
+                )
+
+        class FakeDoc:
+            def __init__(self, fid: str):
+                self.file_id = fid
+
+        class FakeSentMsg:
+            def __init__(self, mid: int, fid: str):
+                self.message_id = mid
+                self.document = FakeDoc(fid)
+
+        call_order = []
+
+        class FakeBot:
+            def __init__(self):
+                self.deleted = []
+
+            async def get_file(self, _fid: str):
+                return FakeTGFile()
+
+            async def send_document(self, **kwargs):
+                call_order.append(("upload", kwargs.get("filename")))
+                return FakeSentMsg(901, "auth_new_combined")
+
+            async def delete_message(self, chat_id, message_id):
+                call_order.append(("delete", message_id))
+                self.deleted.append((chat_id, message_id))
+
+        class FakeCtx:
+            def __init__(self, bot, vdb):
+                self.app = type("A", (), {"bot": bot})()
+                self.file_channel_id = "-100999"
+                self.owner_id = 1
+                self.db = vdb
+                self.logger = config.setup_logging()
+
+        async def fake_verify(items):
+            return [it for it in items if "user1:pass1" in it["proxy"]]
+
+        bot = FakeBot()
+        ctx = FakeCtx(bot, db)
+        with patch.object(ac, "verify_auth_items_async", side_effect=fake_verify):
+            res = asyncio.run(ac._cleanup_private_auth_archive(ctx, TelegramNotifier(ctx)))
+
+        self.assertEqual(res["status"], "ok")
+        self.assertEqual(res["alive"], 1)
+        self.assertEqual(res["dead_removed"], 1)
+        self.assertEqual(res["deleted_msgs"], 2)
+        self.assertEqual(call_order[0][0], "upload")
+        self.assertIn("combined_auth_private", call_order[0][1])
+        self.assertEqual(bot.deleted, [("-100999", 201), ("-100999", 202)])
+        # New combined auth doc tracked ONLY in auth_channel_msgs, NEVER in public channel_archive
+        remaining = db.get_auth_channel_msgs()
+        self.assertEqual(len(remaining), 1)
+        self.assertEqual(remaining[0]["file_id"], "auth_new_combined")
+        self.assertEqual(db.get_all_archive_entries(), [])
+        db.close()
+
     def test_web_server_fail_closed_and_template(self):
         import web_server
         ok, code, _ = web_server._check_logs_auth(type("R", (), {"headers": {}})(), "", False)

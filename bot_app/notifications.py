@@ -172,19 +172,38 @@ class TelegramNotifier:
         payload = "\n".join(it["proxy"] for it in items).encode("utf-8")
 
         targets = ([self.ctx.owner_id] if send_dm else []) + ([self.ctx.file_channel_id] if send_ch else [])
+        file_cid_str = str(self.ctx.file_channel_id or "")
         sent_any = False
         for cid in targets:
             try:
-                await self.ctx.app.bot.send_message(chat_id=cid, text=msg_text, parse_mode=ParseMode.HTML)
+                notice_msg = await self.ctx.app.bot.send_message(chat_id=cid, text=msg_text, parse_mode=ParseMode.HTML)
+                if file_cid_str and str(cid) == file_cid_str and notice_msg and getattr(notice_msg, "message_id", 0):
+                    await asyncio.to_thread(
+                        self.ctx.db.register_auth_channel_msg,
+                        str(cid),
+                        int(notice_msg.message_id),
+                        "",
+                        "notice",
+                    )
                 if len(items) > 2:
                     bio = io.BytesIO(payload)
                     bio.name = f"auth_new_{len(items)}.txt"
-                    await self.ctx.app.bot.send_document(
+                    doc_msg = await self.ctx.app.bot.send_document(
                         chat_id=cid, document=bio, filename=bio.name,
                         caption=f"🔒 {len(items)} new authenticated proxies",
                     )
+                    if file_cid_str and str(cid) == file_cid_str and doc_msg and getattr(doc_msg, "message_id", 0):
+                        fid = doc_msg.document.file_id if getattr(doc_msg, "document", None) else ""
+                        await asyncio.to_thread(
+                            self.ctx.db.register_auth_channel_msg,
+                            str(cid),
+                            int(doc_msg.message_id),
+                            fid,
+                            "doc",
+                        )
                 sent_any = True
-            except Exception:
+            except Exception as e:
+                self.ctx.logger.warning(f"[NOTIFY_AUTH ERROR] chat_id={cid} {type(e).__name__}: {e}")
                 continue
         return sent_any
 

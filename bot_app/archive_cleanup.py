@@ -12,12 +12,14 @@ from telegram.error import BadRequest, RetryAfter
 from bot_app.constants import esc
 from bot_app.context import AppContext
 from bot_app.notifications import TelegramNotifier, _split_file_chunks
-from checker_v2 import check_stream_async
+from checker_v2 import check_stream_async, lookup_country_code_sync, proxy_proto
 from config import DATA_DIR, utc_today_str
 from worker_pkg import (
+    COUNTRY_NAMES,
     delete_channel_archive_entries,
     get_all_channel_archive_entries,
     register_channel_archive,
+    verify_auth_items_async,
 )
 
 CLEANUP_INTERVAL_SECONDS = 7 * 24 * 60 * 60  # 1 week
@@ -66,11 +68,182 @@ async def _delete_message_with_retry(bot, chat_id: str | int, message_id: int, l
     return False
 
 
+async def _cleanup_private_auth_archive(ctx: AppContext, notifier: TelegramNotifier) -> dict:
+    """
+    Cleans private auth notifications & auth_*.txt documents in FILE_CHANNEL_ID while keeping
+    them 100% isolated from public channel_archive / user fallback pools.
+    Uploads the combined alive-only private file FIRST; only deletes old notice/doc messages
+    if every new upload succeeds.
+    """
+    logger = ctx.logger
+    file_cid = str(ctx.file_channel_id)
+    try:
+        old_msgs = await asyncio.to_thread(ctx.db.get_auth_channel_msgs)
+    except Exception:
+        old_msgs = []
+    if not old_msgs:
+        return {"status": "empty", "deleted_msgs": 0, "alive": 0, "uploaded_files": 0}
+
+    _TMP_CLEANUP_DIR.mkdir(parents=True, exist_ok=True)
+    seen: set[str] = set()
+    candidates: list[dict] = []
+
+    def _add_candidate(p: str, proto: str = "", cc: str = "", country: str = ""):
+        p = (p or "").strip()
+        if not p or p.startswith("#") or "@" not in p.split("://", 1)[-1] or p in seen:
+            return
+        seen.add(p)
+        if not cc:
+            host_ip = p.split("://", 1)[-1].rsplit("@", 1)[-1].split(":", 1)[0].strip("[]")
+            cc = lookup_country_code_sync(host_ip)
+        candidates.append({
+            "proxy": p,
+            "proto": (proto or proxy_proto(p) or "HTTP").upper(),
+            "cc": cc or "XX",
+            "country": country or COUNTRY_NAMES.get(cc, cc if cc != "XX" else "Unknown Country"),
+        })
+
+    # Seed from existing private auth_vault rows
+    try:
+        vault_rows = await asyncio.to_thread(ctx.db.list_auth_proxies, False, 5000)
+        for r in vault_rows:
+            _add_candidate(r["proxy"], r.get("proto", ""), r.get("country", ""), r.get("country_name", ""))
+    except Exception:
+        pass
+
+    # Download any auth_*.txt documents tracked in FILE_CHANNEL_ID
+    for m in old_msgs:
+        fid = m.get("file_id") or ""
+        if m.get("kind") != "doc" or not fid:
+            continue
+        tmp_f = _TMP_CLEANUP_DIR / f"auth_dl_{uuid.uuid4().hex}.txt"
+        try:
+            tg_file = await ctx.app.bot.get_file(fid)
+            await tg_file.download_to_drive(custom_path=str(tmp_f))
+            raw_text = await asyncio.to_thread(tmp_f.read_text, "utf-8", "ignore")
+            for line in raw_text.splitlines():
+                _add_candidate(line)
+        except Exception as e:
+            logger.warning(f"[ARCHIVE_CLEANUP AUTH] download failed file_id={fid}: {type(e).__name__}: {e}")
+        finally:
+            tmp_f.unlink(missing_ok=True)
+
+    if not candidates:
+        return {"status": "no_proxies", "deleted_msgs": 0, "alive": 0, "uploaded_files": 0}
+
+    alive_items = await verify_auth_items_async(candidates)
+    if not alive_items:
+        logger.warning(
+            f"[ARCHIVE_CLEANUP AUTH] aborted: 0/{len(candidates)} auth proxies alive; old auth messages kept untouched."
+        )
+        return {
+            "status": "no_alive",
+            "unique": len(candidates),
+            "alive": 0,
+            "uploaded_files": 0,
+            "deleted_msgs": 0,
+        }
+
+    day_str = utc_today_str()
+    base_stem = f"{day_str}_combined_auth_private"
+    src_path = _TMP_CLEANUP_DIR / f"{base_stem}.txt"
+    temp_paths: list[Path] = [src_path]
+    uploaded_new: list[dict] = []
+    failed_uploads = 0
+
+    try:
+        alive_lines = sorted({it["proxy"] for it in alive_items})
+        await asyncio.to_thread(src_path.write_text, "\n".join(alive_lines), "utf-8")
+        chunks = await asyncio.to_thread(_split_file_chunks, src_path, base_stem)
+        for chunk_p, _, _ in chunks:
+            if chunk_p != src_path:
+                temp_paths.append(chunk_p)
+        total_parts = len(chunks)
+        for idx, (chunk_path, chunk_name, chunk_lines) in enumerate(chunks, 1):
+            part_suffix = f" (part {idx}/{total_parts})" if total_parts > 1 else ""
+            caption = (
+                f"🔒 Combined Private Auth — {chunk_lines} alive proxies ({day_str}){part_suffix}\n"
+                "Hidden from public user pools"
+            )
+            try:
+                sent_msg = await notifier._send_document_with_retry(file_cid, chunk_path, chunk_name, caption)
+                if not sent_msg or not sent_msg.document:
+                    failed_uploads += 1
+                    continue
+                uploaded_new.append({
+                    "chat_id": file_cid,
+                    "message_id": int(getattr(sent_msg, "message_id", 0) or 0),
+                    "file_id": sent_msg.document.file_id,
+                    "kind": "doc",
+                })
+            except Exception as e:
+                failed_uploads += 1
+                logger.error(f"[ARCHIVE_CLEANUP AUTH] upload failed file={chunk_name}: {type(e).__name__}: {e}")
+            await asyncio.sleep(1.0)
+    finally:
+        for p in temp_paths:
+            p.unlink(missing_ok=True)
+
+    if failed_uploads > 0 or not uploaded_new:
+        logger.error(
+            f"[ARCHIVE_CLEANUP AUTH] upload incomplete (uploaded={len(uploaded_new)}, failed={failed_uploads}); "
+            "keeping ALL old auth messages untouched."
+        )
+        return {
+            "status": "upload_failed",
+            "unique": len(candidates),
+            "alive": len(alive_items),
+            "uploaded_files": len(uploaded_new),
+            "failed_uploads": failed_uploads,
+            "deleted_msgs": 0,
+        }
+
+    # Register new private combined auth doc(s)
+    for item in uploaded_new:
+        await asyncio.to_thread(
+            ctx.db.register_auth_channel_msg,
+            item["chat_id"],
+            item["message_id"],
+            item["file_id"],
+            item["kind"],
+        )
+
+    # Delete all previous auth notification & doc messages
+    new_msg_ids = {item["message_id"] for item in uploaded_new if item["message_id"] > 0}
+    deleted_msgs = 0
+    old_row_ids: list[int] = []
+    for m in old_msgs:
+        mid = int(m.get("message_id") or 0)
+        if mid <= 0 or mid in new_msg_ids:
+            continue
+        cid = str(m.get("chat_id") or file_cid)
+        ok = await _delete_message_with_retry(ctx.app.bot, cid, mid, logger)
+        if ok:
+            deleted_msgs += 1
+        old_row_ids.append(int(m["id"]))
+        await asyncio.sleep(0.35)
+
+    await asyncio.to_thread(ctx.db.delete_auth_channel_msgs, old_row_ids)
+    logger.info(
+        f"[ARCHIVE_CLEANUP AUTH] done: unique={len(candidates)} alive={len(alive_items)} "
+        f"uploaded={len(uploaded_new)} deleted_msgs={deleted_msgs}"
+    )
+    return {
+        "status": "ok",
+        "unique": len(candidates),
+        "alive": len(alive_items),
+        "dead_removed": max(0, len(candidates) - len(alive_items)),
+        "uploaded_files": len(uploaded_new),
+        "deleted_msgs": deleted_msgs,
+    }
+
+
 async def run_archive_cleanup(ctx: AppContext, reason: str = "manual") -> dict:
     """
     Downloads all tracked archive files from FILE_CHANNEL_ID, deduplicates & re-tests proxies,
     uploads combined alive-only files (<= 10 MB chunks), and ONLY if every new upload succeeds,
     deletes the previous messages from FILE_CHANNEL_ID and removes old rows from channel_archive.
+    Also cleans private auth notifications & auth_*.txt files while keeping them hidden from public pools.
     """
     if _cleanup_lock.locked():
         return {"status": "busy", "message": "Archive cleanup is already running."}
@@ -81,9 +254,32 @@ async def run_archive_cleanup(ctx: AppContext, reason: str = "manual") -> dict:
             return {"status": "no_channel", "message": "FILE_CHANNEL_ID is not configured."}
 
         logger = ctx.logger
+        notifier = TelegramNotifier(ctx)
         entries = await asyncio.to_thread(get_all_channel_archive_entries)
-        if not entries:
+        auth_msgs = []
+        try:
+            auth_msgs = await asyncio.to_thread(ctx.db.get_auth_channel_msgs)
+        except Exception:
+            pass
+        if not entries and not auth_msgs:
             return {"status": "empty", "message": "No archived files tracked yet."}
+
+        if not entries and auth_msgs:
+            auth_res = await _cleanup_private_auth_archive(ctx, notifier)
+            if auth_res.get("status") == "ok":
+                await asyncio.to_thread(_set_last_cleanup_ts, ctx, time.time())
+            return {
+                "status": "ok" if auth_res.get("status") == "ok" else auth_res.get("status", "empty"),
+                "reason": reason,
+                "downloaded_files": 0,
+                "unique_proxies": 0,
+                "alive": 0,
+                "dead_removed": 0,
+                "uploaded_files": 0,
+                "deleted_old_messages": 0,
+                "auth_cleanup": auth_res,
+                "message": "No public archive files; ran private auth cleanup.",
+            }
 
         logger.info(f"[ARCHIVE_CLEANUP] starting ({reason}): {len(entries)} archived file(s)")
         _TMP_CLEANUP_DIR.mkdir(parents=True, exist_ok=True)
@@ -255,6 +451,7 @@ async def run_archive_cleanup(ctx: AppContext, reason: str = "manual") -> dict:
             await asyncio.sleep(0.35)
 
         removed_rows = await asyncio.to_thread(delete_channel_archive_entries, old_file_ids)
+        auth_res = await _cleanup_private_auth_archive(ctx, notifier)
         await asyncio.to_thread(_set_last_cleanup_ts, ctx, time.time())
 
         result = {
@@ -269,6 +466,7 @@ async def run_archive_cleanup(ctx: AppContext, reason: str = "manual") -> dict:
             "deleted_old_messages": deleted_msgs,
             "delete_skipped": delete_skipped,
             "removed_archive_rows": removed_rows,
+            "auth_cleanup": auth_res,
         }
         logger.info(
             f"[ARCHIVE_CLEANUP] done ({reason}): files={downloaded_files} unique={len(unique_proxies)} "
@@ -286,6 +484,17 @@ def format_cleanup_report(res: dict) -> str:
         if res.get("delete_skipped")
         else ""
     )
+    auth = res.get("auth_cleanup") or {}
+    auth_note = ""
+    if auth.get("status") == "ok":
+        auth_note = (
+            f"\n\n🔒 <b>Private Auth Cleanup</b> (hidden from public):\n"
+            f"• Alive kept: <code>{auth.get('alive', 0)}</code> · Dead removed: <code>{auth.get('dead_removed', 0)}</code>\n"
+            f"• Combined files uploaded: <code>{auth.get('uploaded_files', 0)}</code>\n"
+            f"• Old auth notices/files deleted: <code>{auth.get('deleted_msgs', 0)}</code>"
+        )
+    elif auth.get("status") in ("upload_failed", "no_alive"):
+        auth_note = f"\n\n🔒 <b>Private Auth Cleanup</b>: skipped safely ({esc(auth.get('status'))}); old auth msgs kept."
     return (
         f"🧹 <b>Archive Cleanup Complete</b> (<code>{esc(res.get('reason', 'manual'))}</code>)\n\n"
         f"• Files downloaded: <code>{res['downloaded_files']}</code>\n"
@@ -295,6 +504,7 @@ def format_cleanup_report(res: dict) -> str:
         f"• New combined files uploaded: <code>{res['uploaded_files']}</code>\n"
         f"• Old messages deleted: <code>{res['deleted_old_messages']}</code>"
         f"{skipped_note}"
+        f"{auth_note}"
     )
 
 
