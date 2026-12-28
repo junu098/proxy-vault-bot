@@ -37,6 +37,7 @@ STATE = {
     "done_for_day": False,
     "paused": False,
     "summary_sent_date": None,
+    "pending_summary_date": None,
     "hour_key": utc_hour_key(),
     "hour_scraped": 0,
     "last_sweep_checked": 0,

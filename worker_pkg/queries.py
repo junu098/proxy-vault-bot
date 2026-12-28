@@ -65,8 +65,8 @@ def all_countries_done() -> bool:
     )
 
 
-def build_summary() -> dict:
-    day, db = _today(), get_db()
+def build_summary(day: Optional[str] = None) -> dict:
+    day, db = day or _today(), get_db()
     max_total, max_elite = get_max_limits()
     return {
         "date": day, "done": STATE["done_for_day"], "paused": STATE.get("paused", False),

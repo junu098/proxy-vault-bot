@@ -40,6 +40,10 @@ def format_batch_line(result: dict, country: str) -> str:
     )
 
 
+_MAX_OWNER_BATCH_BUFFER = 10_000
+_SUMMARY_RETRY_INTERVAL_SEC = 60.0
+
+
 async def _flush_owner_batch(on_send_batch=None, force: bool = False):
     if not on_send_batch or not STATE["owner_batch"]:
         return
@@ -48,12 +52,19 @@ async def _flush_owner_batch(on_send_batch=None, force: bool = False):
     lines = sorted(STATE["owner_batch"])
     num = STATE["owner_batch_num"]
     STATE["owner_batch"] = []
-    STATE["owner_batch_num"] += 1
     filename = f"proxies_{STATE['date']}_batch{num}_{len(lines)}.txt"
+    ok = False
     try:
-        await on_send_batch(filename, "\n".join(lines).encode("utf-8"), f"📦 Batch {num} — {len(lines)} proxies ({STATE['date']})")
-    except Exception:
-        pass
+        res = await on_send_batch(filename, "\n".join(lines).encode("utf-8"), f"📦 Batch {num} — {len(lines)} proxies ({STATE['date']})")
+        ok = True if res is None else bool(res)
+    except Exception as e:
+        log(f"SCRAPER: WARNING owner batch {num} send failed ({type(e).__name__}: {e})")
+    if ok:
+        STATE["owner_batch_num"] += 1
+    else:
+        log(f"SCRAPER: WARNING owner batch {num} ({len(lines)} lines) not sent; keeping in buffer")
+        merged = lines + STATE["owner_batch"]
+        STATE["owner_batch"] = merged[-_MAX_OWNER_BATCH_BUFFER:]
 
 
 async def run_forever(
@@ -66,19 +77,16 @@ async def run_forever(
     await ensure_mmdb_readers()
     db = get_db()
     last_date = _today()
+    last_summary_retry_ts = -_SUMMARY_RETRY_INTERVAL_SEC
     STATE["date"] = last_date
 
     while True:
-        if STATE.get("paused"):
-            await asyncio.sleep(3)
-            continue
-
         today = _today()
         if today != last_date:
             await _flush_owner_batch(on_send_batch, force=True)
             if on_summary and STATE["summary_sent_date"] != last_date:
-                await on_summary(build_summary())
-                STATE["summary_sent_date"] = last_date
+                STATE["pending_summary_date"] = last_date
+                last_summary_retry_ts = -_SUMMARY_RETRY_INTERVAL_SEC
             db.prune_checked_before(today)
             db.prune_quotas_before(today)
             STATE.update(date=today, done_for_day=False, summary_sent_date=None, hour_key=utc_hour_key(), hour_scraped=0)
@@ -86,6 +94,25 @@ async def run_forever(
             log(f"SCRAPER: UTC day rolled over -> {today}")
             if on_day_reset:
                 await on_day_reset(today)
+
+        pending_day = STATE.get("pending_summary_date")
+        if pending_day and on_summary and (time.monotonic() - last_summary_retry_ts) >= _SUMMARY_RETRY_INTERVAL_SEC:
+            last_summary_retry_ts = time.monotonic()
+            summary_prev = build_summary(pending_day)
+            if not any(c > 0 for c in summary_prev["counts"].values()):
+                log(f"SCRAPER: no proxies to archive for {pending_day}; clearing pending summary")
+                STATE["pending_summary_date"] = None
+            else:
+                ok = await on_summary(summary_prev)
+                if ok:
+                    STATE["pending_summary_date"] = None
+                    log(f"SCRAPER: daily summary posted for {pending_day}")
+                else:
+                    log(f"SCRAPER: WARNING daily summary failed for {pending_day}; will retry in {int(_SUMMARY_RETRY_INTERVAL_SEC)}s")
+
+        if STATE.get("paused"):
+            await asyncio.sleep(3)
+            continue
 
         now_hour = utc_hour_key()
         if STATE["hour_key"] != now_hour:
@@ -97,8 +124,8 @@ async def run_forever(
             STATE["done_for_day"] = True
             await _flush_owner_batch(on_send_batch, force=True)
             if on_summary and STATE["summary_sent_date"] != today:
-                await on_summary(build_summary())
-                STATE["summary_sent_date"] = today
+                if await on_summary(build_summary(today)):
+                    STATE["summary_sent_date"] = today
             for _ in range(60):
                 if not STATE["done_for_day"] or STATE["paused"] or _today() != last_date:
                     break

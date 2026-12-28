@@ -93,6 +93,12 @@ async def handle_ops_callback(query, ud: dict, data: str) -> bool:
     if data in storage_actions:
         fn, tmpl = storage_actions[data]
         removed = await asyncio.to_thread(fn)
+        if data in ("storage_clear_today", "storage_clear_all_yes"):
+            STATE["done_for_day"] = False
+            STATE["summary_sent_date"] = None
+            STATE["owner_batch"] = []
+        if data == "storage_clear_all_yes":
+            STATE["pending_summary_date"] = None
         await safe_edit(query, tmpl.format(removed), parse_mode=ParseMode.HTML, reply_markup=owner_storage_kb())
         return True
 

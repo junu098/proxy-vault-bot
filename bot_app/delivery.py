@@ -88,7 +88,8 @@ async def fetch_proxies_with_channel_fallback(
                     elite_extra += 1
                 if len(extra) >= max_extra:
                     break
-        except Exception:
+        except Exception as e:
+            ctx.logger.warning(f"[CHANNEL_FALLBACK ERROR] file_id={file_id} cat={entry_cat}: {type(e).__name__}: {e}")
             continue
         finally:
             tmp_file.unlink(missing_ok=True)

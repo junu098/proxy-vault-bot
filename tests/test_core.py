@@ -215,6 +215,132 @@ class TestProxyVaultCore(unittest.TestCase):
         FakeBot.send_message.assert_awaited_once()
         FakeBot.send_document.assert_not_awaited()
 
+    def test_build_summary_accepts_explicit_day(self):
+        from worker_pkg import queries as q
+
+        class FakeDB:
+            def list_countries(self):
+                return ["US"]
+
+            def get_all_country_stats(self, day):
+                return {"US": {"total": 5, "elite": 1}} if day == "2026-12-27" else {}
+
+            def get_summary_counts(self, day):
+                return {"ELITE-RESIDENTIAL/HTTP/US": 1} if day == "2026-12-27" else {}
+
+        with patch.object(q, "_today", return_value="2026-12-28"), \
+             patch.object(q, "get_db", return_value=FakeDB()), \
+             patch.object(q, "get_max_limits", return_value=(1000, 10)):
+            s = q.build_summary("2026-12-27")
+        self.assertEqual(s["date"], "2026-12-27")
+        self.assertEqual(s["counts"], {"ELITE-RESIDENTIAL/HTTP/US": 1})
+        self.assertEqual(s["country_stats"], {"US": {"total": 5, "elite": 1}})
+
+    def test_notifications_summary_uploads_even_if_log_group_fails(self):
+        from bot_app import notifications as notif
+        import config
+
+        class FakeDoc:
+            file_id = "file_abc"
+
+        class FakeMsg:
+            document = FakeDoc()
+
+        class FakeBot:
+            send_message = AsyncMock(side_effect=RuntimeError("log group down"))
+            send_document = AsyncMock(return_value=FakeMsg())
+
+        class FakeApp:
+            bot = FakeBot()
+
+        class FakeCtx:
+            app = FakeApp()
+            file_channel_id = "-100999"
+            log_group_id = "-100123"
+            owner_id = 1
+            logger = config.setup_logging()
+
+        def fake_export(_day, _cat, out_path):
+            Path(out_path).write_text("http://1.2.3.4:8080\n", encoding="utf-8")
+            return 1
+
+        with patch.object(notif, "export_category_txt", side_effect=fake_export), \
+             patch.object(notif, "register_channel_archive") as mock_reg:
+            ok = asyncio.run(
+                notif.TelegramNotifier(FakeCtx()).on_summary({
+                    "date": "2026-12-27",
+                    "countries": ["US"],
+                    "country_stats": {"US": {"total": 1, "elite": 1}},
+                    "counts": {"ELITE-RESIDENTIAL/HTTP/US": 1},
+                })
+            )
+        self.assertTrue(ok)
+        FakeBot.send_message.assert_awaited_once()
+        FakeBot.send_document.assert_awaited_once()
+        mock_reg.assert_called_once()
+
+    def test_notifications_summary_false_when_file_channel_fails(self):
+        from bot_app import notifications as notif
+        import config
+
+        class FakeBot:
+            send_message = AsyncMock(return_value=None)
+            send_document = AsyncMock(side_effect=RuntimeError("forbidden"))
+
+        class FakeApp:
+            bot = FakeBot()
+
+        class FakeCtx:
+            app = FakeApp()
+            file_channel_id = "-100999"
+            log_group_id = "-100123"
+            owner_id = 1
+            logger = config.setup_logging()
+
+        def fake_export(_day, _cat, out_path):
+            Path(out_path).write_text("http://1.2.3.4:8080\n", encoding="utf-8")
+            return 1
+
+        with patch.object(notif, "export_category_txt", side_effect=fake_export):
+            ok = asyncio.run(
+                notif.TelegramNotifier(FakeCtx()).on_summary({
+                    "date": "2026-12-27",
+                    "countries": ["US"],
+                    "country_stats": {"US": {"total": 1, "elite": 1}},
+                    "counts": {"ELITE-RESIDENTIAL/HTTP/US": 1},
+                })
+            )
+        self.assertFalse(ok)
+
+    def test_split_file_chunks_and_owner_batch_restore(self):
+        from bot_app.notifications import _split_file_chunks
+        from worker_pkg import loop as lp
+
+        src = Path("data") / "tmp_chunk_test.txt"
+        src.parent.mkdir(parents=True, exist_ok=True)
+        src.write_text("\n".join(f"http://1.2.3.{i}:8080" for i in range(1, 11)) + "\n", encoding="utf-8")
+        try:
+            chunks = _split_file_chunks(src, "2026-12-27_TEST", max_bytes=60)
+            self.assertGreater(len(chunks), 1)
+            total_lines = sum(n for _, _, n in chunks)
+            self.assertEqual(total_lines, 10)
+            for p, _, _ in chunks:
+                p.unlink(missing_ok=True)
+        finally:
+            src.unlink(missing_ok=True)
+
+        orig_batch = list(lp.STATE["owner_batch"])
+        orig_num = lp.STATE["owner_batch_num"]
+        try:
+            lp.STATE["owner_batch"] = ["line1", "line2"]
+            lp.STATE["owner_batch_num"] = 5
+            asyncio.run(lp._flush_owner_batch(AsyncMock(return_value=False), force=True))
+            self.assertEqual(lp.STATE["owner_batch"], ["line1", "line2"])
+            self.assertEqual(lp.STATE["owner_batch_num"], 5)
+        finally:
+            lp.STATE["owner_batch"] = orig_batch
+            lp.STATE["owner_batch_num"] = orig_num
+
     def test_web_server_fail_closed_and_template(self):
         import web_server
         ok, code, _ = web_server._check_logs_auth(type("R", (), {"headers": {}})(), "", False)

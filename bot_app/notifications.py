@@ -5,6 +5,7 @@ import io
 from pathlib import Path
 
 from telegram.constants import ParseMode
+from telegram.error import RetryAfter
 
 from bot_app.constants import esc
 from bot_app.context import AppContext
@@ -19,21 +20,71 @@ from scraper_worker import (
 from sources_pkg import flag_emoji
 
 
+_MAX_ARCHIVE_CHUNK_BYTES = 10 * 1024 * 1024
+
+
+def _split_file_chunks(src_path: Path, base_stem: str, max_bytes: int = _MAX_ARCHIVE_CHUNK_BYTES) -> list[tuple[Path, str, int]]:
+    """Splits a large .txt export into <= max_bytes line-aligned chunks so Telegram get_file (20 MB limit) always works."""
+    size = src_path.stat().st_size if src_path.exists() else 0
+    if size <= max_bytes:
+        with src_path.open("rb") as fh:
+            lines = sum(1 for _ in fh)
+        return [(src_path, f"{base_stem}.txt", lines)]
+
+    chunks: list[tuple[Path, str, int]] = []
+    part_idx = 1
+    cur_lines: list[bytes] = []
+    cur_bytes = 0
+    with src_path.open("rb") as fh:
+        for line in fh:
+            if cur_lines and cur_bytes + len(line) > max_bytes:
+                out_name = f"{base_stem}_part{part_idx}.txt"
+                out_p = src_path.parent / out_name
+                out_p.write_bytes(b"".join(cur_lines))
+                chunks.append((out_p, out_name, len(cur_lines)))
+                part_idx += 1
+                cur_lines = []
+                cur_bytes = 0
+            cur_lines.append(line)
+            cur_bytes += len(line)
+    if cur_lines:
+        out_name = f"{base_stem}_part{part_idx}.txt"
+        out_p = src_path.parent / out_name
+        out_p.write_bytes(b"".join(cur_lines))
+        chunks.append((out_p, out_name, len(cur_lines)))
+    return chunks
+
+
 class TelegramNotifier:
     def __init__(self, ctx: AppContext):
         self.ctx = ctx
 
-    async def send_owner_batch(self, filename: str, content: bytes, caption: str):
+    async def _send_document_with_retry(self, chat_id, doc_path: Path, filename: str, caption: str):
+        for attempt in range(2):
+            try:
+                with open(doc_path, "rb") as fh:
+                    return await self.ctx.app.bot.send_document(
+                        chat_id=chat_id, document=fh, filename=filename, caption=caption
+                    )
+            except RetryAfter as e:
+                if attempt == 0:
+                    await asyncio.sleep(float(e.retry_after) + 0.5)
+                    continue
+                raise
+
+    async def send_owner_batch(self, filename: str, content: bytes, caption: str) -> bool:
         if not self.ctx.owner_id or not self.ctx.app:
-            return
+            return False
         try:
             bio = io.BytesIO(content)
             bio.name = filename
             await self.ctx.app.bot.send_document(
                 chat_id=self.ctx.owner_id, document=bio, filename=filename, caption=caption
             )
-        except Exception:
-            pass
+            return True
+        except Exception as e:
+            self.ctx.logger.warning(f"[NOTIFY_OWNER_BATCH ERROR] {filename}: {type(e).__name__}: {e}")
+            return False
 
     async def on_new_country(self, code: str):
         cid = self.ctx.log_group_id
@@ -152,41 +203,60 @@ class TelegramNotifier:
         if len(lines) > 52:
             lines = lines[:52] + [f"\n<i>…and {len(summary['country_stats']) - 50} more countries.</i>"]
 
-        sent_any = False
-        try:
-            if log_cid:
+        log_ok = False
+        if log_cid:
+            try:
                 await self.ctx.app.bot.send_message(
                     chat_id=log_cid, text="\n".join(lines), parse_mode=ParseMode.HTML
                 )
-                sent_any = True
-            if file_cid:
-                tmp_dir = Path("data") / "tmp_deliver"
-                tmp_dir.mkdir(parents=True, exist_ok=True)
-                present_cats = sorted({k.split("/", 1)[0] for k, c in summary["counts"].items() if c > 0})
-                for cat in present_cats:
-                    out_name = f"{day_str}_{cat}.txt"
-                    out_path = tmp_dir / out_name
+                log_ok = True
+            except Exception as e:
+                self.ctx.logger.error(f"[NOTIFY_SUMMARY LOG_GROUP ERROR] {type(e).__name__}: {e}")
+
+        present_cats = sorted({k.split("/", 1)[0] for k, c in summary["counts"].items() if c > 0})
+        if file_cid and present_cats:
+            tmp_dir = Path("data") / "tmp_deliver"
+            tmp_dir.mkdir(parents=True, exist_ok=True)
+            uploaded_files = 0
+            failed_files = 0
+            for cat in present_cats:
+                base_stem = f"{day_str}_{cat}"
+                out_path = tmp_dir / f"{base_stem}.txt"
+                chunks: list[tuple[Path, str, int]] = []
+                try:
                     count = await asyncio.to_thread(export_category_txt, day_str, cat, out_path)
                     if count <= 0:
                         continue
-                    try:
-                        with open(out_path, "rb") as fh:
-                            sent_msg = await self.ctx.app.bot.send_document(
-                                chat_id=file_cid, document=fh, filename=out_name,
-                                caption=f"📦 {cat} — {count} verified proxies ({day_str})",
+                    chunks = await asyncio.to_thread(_split_file_chunks, out_path, base_stem)
+                    total_parts = len(chunks)
+                    for idx, (chunk_path, chunk_name, chunk_lines) in enumerate(chunks, 1):
+                        part_suffix = f" (part {idx}/{total_parts})" if total_parts > 1 else ""
+                        try:
+                            sent_msg = await self._send_document_with_retry(
+                                file_cid, chunk_path, chunk_name,
+                                f"📦 {cat} — {chunk_lines} verified proxies ({day_str}){part_suffix}",
                             )
-                        sent_any = True
-                        if sent_msg and sent_msg.document:
-                            await asyncio.to_thread(
-                                register_channel_archive, sent_msg.document.file_id, cat, day_str, count, out_name
-                            )
-                    finally:
-                        out_path.unlink(missing_ok=True)
-                    await asyncio.sleep(1.5)
-            return sent_any
-        except Exception as e:
-            self.ctx.logger.error(f"[NOTIFY_SUMMARY ERROR] {type(e).__name__}: {e}")
-            return sent_any
+                            uploaded_files += 1
+                            if sent_msg and sent_msg.document:
+                                await asyncio.to_thread(
+                                    register_channel_archive, sent_msg.document.file_id, cat, day_str, chunk_lines, chunk_name
+                                )
+                        except Exception as e:
+                            failed_files += 1
+                            self.ctx.logger.error(f"[NOTIFY_SUMMARY FILE_CHANNEL ERROR] file={chunk_name} {type(e).__name__}: {e}")
+                        await asyncio.sleep(1.5)
+                except Exception as e:
+                    failed_files += 1
+                    self.ctx.logger.error(f"[NOTIFY_SUMMARY FILE_CHANNEL ERROR] cat={cat} {type(e).__name__}: {e}")
+                finally:
+                    for chunk_path, _, _ in chunks:
+                        chunk_path.unlink(missing_ok=True)
+                    out_path.unlink(missing_ok=True)
+            return failed_files == 0 and uploaded_files > 0
+
+        if file_cid and not present_cats:
+            self.ctx.logger.info(f"[NOTIFY_SUMMARY] No proxies found to upload for {day_str}")
+        return log_ok
 
     async def on_source_change(self, change: dict):
         if not self.ctx.owner_id or not self.ctx.app:
